@@ -130,13 +130,16 @@ fork（`taylor840326/juicefs`）侧事实：
 | 仓库 secret | **0** |
 | 历史 workflow run | **0** |
 | 仓库已有 tag | 上游 tag 已被 fork 带过来（`v1.4.2`、`v1.4.1`、`v1.4.0`、`v1.3.4`、`v1.3.3`、`v1.3.1`…） |
+| `.github/workflows/*.yml` 文件 | 在 `main` 上存在（`release.yml` = `4c50baaa`，另有 chaos/coverage/compile 等十余个） |
+| **推送 `v1.3.4-qos` tag 后的实测**（2026-12-14） | **0 个 run 被触发**：`actions/workflows.total_count = 0`、`actions/runs.total_count = 0` |
 
 结论：
 
-1. **推送一个新 tag 会触发**该 workflow（触发条件本身满足）；
-2. 但**必然失败**：缺 `GH_PERSONAL_ACCESS_TOKEN`、`MAVEN_GPG_PRIVATE_KEY`、`OSSRH_USERNAME` / `OSSRH_TOKEN`、`MAVEN_GPG_PASSPHRASE` 五类 secret；`make release` 还依赖 `juicedata/golang-cross` 镜像（Docker Hub 上 public，`is_private=false`，但由第三方维护、随时可能变更）与 privileged docker-in-docker；
-3. **复用上游 tag 名不会触发**：`v1.4.2` 等 tag 已在 fork 上存在，`git push fork v1.4.2` 不会产生新的 tag push 事件。要出包必须用**新的 tag 名**（见 4.4）；
-4. Java SDK（`juicefs-hadoop-1.4.2.jar`，203 MB）与 Maven Central 发布是上游发行链路的一部分，与我们的二进制需求无关，应当从定制流水线里去掉。
+1. **注册前 tag 推送不会触发任何流水线**——虽然 `release.yml` 的触发条件（`push tags: v*`）满足、Actions 也是开着的，但该仓库**一个 workflow 都没注册**（文件在、注册数 0，`v1.3.4-qos` 推送后 0 个 run 可作证）。GitHub 对 fork 继承来的 workflow 不做注册，需要一次「重新启用 Actions」或「向默认分支推送」才会注册。**已验证的注册方法**：`PUT /repos/{owner}/{repo}/actions/permissions {"enabled":false}` 再 `{"enabled":true}`，注册立刻从 0 变 **40**（其中 33 个被 GitHub 自动标记 `disabled_fork`，6 个 `active`：`check-doc.yaml`、`dependency-review.yml`、`lance-resolver-fixture-drift.yml`、`mutate-test-sdk.yml`、`mutate-test.yml`、`release.yml`；这些活跃项分别限定 `main` 分支路径、PR 或 release 事件，不会在普通 tag 推送时乱跑）；
+2. **注册后 tag 推送确实会触发**：用一个临时 tag `v1.3.4-qos-triggertest` 实测，`release` workflow 立即被拉起（run `49237336606`），跑到 `goreleaser release` 步骤时人工取消（无 secret 无法发布。取消后临时 tag 已删除）。这说明「tag → CI」这条链路本身是通的，缺的只是发布配置；
+3. 注册之后也**必然失败**：缺 `GH_PERSONAL_ACCESS_TOKEN`、`MAVEN_GPG_PRIVATE_KEY`、`OSSRH_USERNAME` / `OSSRH_TOKEN`、`MAVEN_GPG_PASSPHRASE` 五类 secret；`make release` 还依赖 `juicedata/golang-cross` 镜像（Docker Hub 上 public，`is_private=false`，但由第三方维护、随时可能变更）与 privileged docker-in-docker；
+4. **复用上游 tag 名不会触发**：`v1.4.2` 等 tag 已在 fork 上存在，`git push fork v1.4.2` 不会产生新的 tag push 事件。要出包必须用**新的 tag 名**（见 4.4）；
+5. Java SDK（`juicefs-hadoop-1.4.2.jar`，203 MB）与 Maven Central 发布是上游发行链路的一部分，与我们的二进制需求无关，应当从定制流水线里去掉。
 
 ### 4.2 目标
 
@@ -146,7 +149,7 @@ fork 自有的发布流水线：**不依赖上游 secret 与上游镜像**，tag
 
 | 编号 | 需求 | 说明 |
 |---|---|---|
-| F1 | tag 触发 | `push` 名形如 `v*` 的新 tag 自动触发；tag 名规则见 4.4 |
+| F1 | tag 触发 | `push` 名形如 `v*` 的新 tag 自动触发；tag 名规则见 4.4。**前置条件：workflow 已注册**（2026-12-14 已通过启停 Actions 完成注册，40 个 workflow 可见） |
 | F2 | 产物矩阵 | 第 5 节的 8 个产物全部产出，缺一即失败 |
 | F3 | 校验文件 | 生成 `checksums.txt`（sha256），随 Release 一起发布 |
 | F4 | Release 说明 | 自动生成 changelog（提交范围 = 上一个 tag..当前 tag） |
@@ -169,6 +172,7 @@ fork 自有的发布流水线：**不依赖上游 secret 与上游镜像**，tag
 
 ### 4.5 实现路径（建议）
 
+0. 确认 workflow 已注册（`actions/workflows.total_count > 0`；为 0 时启停一次 Actions）；新增的 workflow 文件进入默认分支后自动注册；
 1. 新增 `.github/workflows/release-qos.yml`，**不改上游 `release.yml`**（上游文件保持可跟随，降低 rebase 冲突）；
 2. 用官方 `goreleaser/goreleaser-action` + 自建 build 镜像（内含 mingw、osxcross、aarch64 musl 交叉工具链、ceph 客户端库），镜像按 digest 固定；
 3. ceph 变体单独 job（需要 Ceph 客户端库与 glibc 基线容器，见 5.3）；
