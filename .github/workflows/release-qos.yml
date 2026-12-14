@@ -89,7 +89,9 @@ jobs:
       - name: package
         run: |
           for a in arm64 amd64; do
-            tar -czf "juicefs-${VERSION}-darwin-${a}.tar.gz" "juicefs-darwin-${a}" LICENSE README.md
+            cp "juicefs-darwin-${a}" juicefs
+            tar -czf "juicefs-${VERSION}-darwin-${a}.tar.gz" juicefs LICENSE README.md
+            rm -f juicefs
           done
           ls -lh juicefs-*.tar.gz
       - uses: actions/upload-artifact@v4
@@ -184,9 +186,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          R="-R $GITHUB_REPOSITORY"
+          if gh release view "$TAG" $R >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* $R --clobber
           else
-            gh release create "$TAG" dist/* --title "$TAG" --notes-file notes.md
+            gh release create "$TAG" dist/* $R --title "$TAG" --notes-file notes.md
           fi
-          gh release view "$TAG" --json assets --jq '.assets[].name'
+          gh release view "$TAG" $R --json assets --jq '.assets[].name'
