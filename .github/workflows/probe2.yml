@@ -1,0 +1,42 @@
+name: probe2
+on: push
+jobs:
+  ceph-amd64:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - name: install ceph dev libs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq librados-dev librbd-dev
+          dpkg -l | grep -E 'librados|librbd' | head -3
+      - name: build with ceph tag
+        run: |
+          CGO_ENABLED=1 go build -buildvcs=false -trimpath -tags ceph -o juicefs-ceph .
+          file juicefs-ceph
+          ldd juicefs-ceph | grep -E 'rados|rbd' | head -3
+          ./juicefs-ceph version
+  ceph-arm64:
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - name: install ceph dev libs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq librados-dev librbd-dev
+          dpkg -l | grep -E 'librados|librbd' | head -3
+      - name: build with ceph tag
+        run: |
+          CGO_ENABLED=1 go build -buildvcs=false -trimpath -tags ceph -o juicefs-ceph .
+          file juicefs-ceph
+          ldd juicefs-ceph | grep -E 'rados|rbd' | head -3
+          ./juicefs-ceph version
+  win-arm64:
+    runs-on: windows-11-arm
+    steps:
+      - run: |
+          echo "windows arm64 runner works"; go version; systeminfo | Select-String "System Type"
