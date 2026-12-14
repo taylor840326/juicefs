@@ -63,7 +63,7 @@ GitHub Actions ──► Release 产物（二进制矩阵, 见第 5 节）
 
 ### 3.2 定制分支的改动面
 
-`qos` 分支相对 `v1.3.0`：**35 个文件，`+4830 / -4`**，其中 26 个代码文件：
+`qos` 分支相对基线（`v1.3.0`，rebase 后等价于 `v1.3.4`）：**36 个文件，`+5134 / -4`**，其中 26 个代码文件：
 
 - 新增：`pkg/qos/*`（9 个文件）、`pkg/vfs/qos.go`、`pkg/vfs/qos_policy.go`、`cmd/qos.go`、`docs/zh_cn/qos/*`
 - 改动：`cmd/flags.go`、`cmd/main.go`、`cmd/mount.go`、`cmd/mount_unix.go`、`Makefile`、`pkg/meta/interface.go`、`pkg/vfs/{handle,internal,vfs,vfs_unix,vfs_test}.go`
@@ -76,8 +76,10 @@ GitHub Actions ──► Release 产物（二进制矩阵, 见第 5 节）
 
 | 目标 tag | 应用结果 | 冲突 | 编译/测试 |
 |---|---|---|---|
-| `v1.3.4` | **35/35 全部干净，exit 0** | 0 | macOS arm64 编译通过（21s）；`juicefs mount --help` 有 14 个 `--qos-*` 参数；`go test ./pkg/qos` 通过（5.25s） |
-| `v1.4.2` | 32/35 干净 | `pkg/vfs/handle.go` 1 处、`pkg/vfs/internal.go` 1 处、`pkg/vfs/vfs.go` 3 处，共 **5 个 hunk** | 未验证（需先解冲突） |
+| `v1.3.4`（**已升级**，2026-12-14） | `git rebase v1.3.4` 重放 **19 个提交，零冲突**（与 3-way 补丁 35/35 干净一致） | 0 | macOS arm64 编译 14.6s；`juicefs version` = `1.3.4+unknown`；`mount --help` 有 14 个 `--qos-*` 参数；`go test ./pkg/qos` ok 5.248s |
+| `v1.4.2`（未升级） | 32/35 干净 | `pkg/vfs/handle.go` 1 处、`pkg/vfs/internal.go` 1 处、`pkg/vfs/vfs.go` 3 处，共 **5 个 hunk** | 未验证（需先解冲突） |
+
+> 踩坑（已踩过一次）：定制仓原为**浅克隆**，`v1.3.4` 的提交对象在场但**没有父链**——此时 `git rebase v1.3.4` 会把 `v1.3.0` 之前的提交误判为待重放提交并报 add/add 冲突。正确做法是先 `git fetch --unshallow fork`（实测 78s）把历史接上，再 rebase。
 
 `v1.4.2` 的冲突都不是语义冲突，而是上游在同一位置改了：
 - `newFileHandle(inode, length, flags, tierID uint8)`（上游新增分层参数）vs 我们加的 `scope *qos.Scope` → 合并签名即可；
@@ -90,7 +92,7 @@ GitHub Actions ──► Release 产物（二进制矩阵, 见第 5 节）
 
 | 编号 | 步骤 | 命令要点 |
 |---|---|---|
-| U1 | 在官方镜像仓取目标 tag | `git -C juicefs fetch --depth=1 origin refs/tags/vX.Y.Z:refs/tags/vX.Y.Z` |
+| U1 | 在官方镜像仓取目标 tag | `git -C juicefs fetch --depth=1 origin refs/tags/vX.Y.Z:refs/tags/vX.Y.Z`；若定制仓是浅克隆，先 `git fetch --unshallow fork` 再接 tag，否则 rebase 会误判提交 |
 | U2 | 量化上游改动 | `git -C juicefs diff --shortstat v1.3.0 vX.Y.Z`，并针对第 3.2 节的 26 个文件单独 `diff --stat` |
 | U3 | 量化补丁冲突 | 建临时 worktree 检出目标 tag，`git apply --3way <patch>`，统计 `UU` 文件与 hunk |
 | U4 | 解冲突 | 以「上游结构 + QoS 语义」为准；签名类冲突合并参数，调用点补参数 |
@@ -163,7 +165,7 @@ fork 自有的发布流水线：**不依赖上游 secret 与上游镜像**，tag
 | B | `qos-v1.3.4.1` | 完全避开 `v*` 触发冲突 | 需要单独的 `on: push: tags: qos-v*` 规则 |
 | C | `v1.3.4+ceph` 等 | 表达变体 | `+` 在部分工具链（goreleaser/semver）里语义特殊，不推荐 |
 
-> 建议方案 A（`v<upstream>-qos.<n>`）：一个定制版本对应一个上游基线，`n` 在同一个上游基线上递增。
+> **已定（2026-12-14）：采用方案 A 的简化形式 `v<upstream>-qos`，首个 tag 为 `v1.3.4-qos`**；同一上游基线如需重发，再递增为 `v1.3.4-qos.2`。
 
 ### 4.5 实现路径（建议）
 
@@ -267,8 +269,8 @@ fork 自有的发布流水线：**不依赖上游 secret 与上游镜像**，tag
 
 | 编号 | 问题 | 倾向 | 影响 |
 |---|---|---|---|
-| Q1 | tag 命名方案（4.4） | 方案 A `v1.3.4-qos.1` | 触发规则与产物命名 |
-| Q2 | 升级目标：先 `v1.3.4` 还是直接 `v1.4.2` | 先 `v1.3.4`（已实测零冲突），再评估 `v1.4.x` | 排期 |
+| Q1 | tag 命名方案（4.4） | **已定：`v1.3.4-qos`（方案 A 简化形式）** | 触发规则与产物命名 |
+| Q2 | 升级目标：先 `v1.3.4` 还是直接 `v1.4.2` | **已定：先 `v1.3.4`（已完成，tag `v1.3.4-qos`）**，`v1.4.x` 另行排期 | 排期 |
 | Q3 | rebase 还是 merge（3.5） | `v1.3.x` rebase、跨大版本 merge | 历史形态 |
 | Q4 | Java SDK jar 是否继续发布 | 不发布 | 体积与 Maven 凭证 |
 | Q5 | windows-arm64 是否本期交付 | 需 PoC 后定 | 矩阵 B4 |
