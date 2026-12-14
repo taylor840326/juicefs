@@ -11,7 +11,7 @@
 |---|---|---|
 | F1 卷级 QoS | `qos.Manager` + tenant `cap` | 策略里的 `cap` 是最后一道总闸，未命中任何规则的路径都继承它 |
 | F2 目录级 QoS | `pkg/vfs/qos_policy.go` `qosScope` | 从操作目标的 inode 向上找最近带规则的祖先，命中谁的规则就用谁的配额 |
-| F3 跨客户端共享 | `cmd/qosd/main.go` + `pkg/qos/lease.go` | 各挂载进程向同一个 `qosd` 按需申请令牌，父子桶一起扣，Σ 子目录 ≤ 租户 cap |
+| F3 跨客户端共享 | `pkg/qos/lease.go`（客户端）+ 外部 qosd | 各挂载进程向同一个 `qosd` 按需申请令牌，父子桶一起扣，Σ 子目录 ≤ 租户 cap |
 | F4 严格分区 | `Manager.chargeLocal` / `Counter.Grant` | 子规则的桶独立，顺序消耗；兄弟目录剩余额度不会被借用 |
 | F5 读写带宽 | `Limits.ReadBandwidth/WriteBandwidth` | 方向桶优先，未设置时回退到共享 `bandwidth` |
 | F6 数据 IOPS | `Limits.IOPS/ReadIOPS/WriteIOPS` | 每次数据操作先扣 1 个 IOPS，再按字节扣带宽 |
@@ -106,59 +106,17 @@ juicefs mount sqlite3:///data/meta.db /mnt/jfs \
 - 策略 JSON 与本地文件同构：`tenant`、`volume`、`version`、`cap`、`rules[]`。路径规则在挂载端解析为 inode（`--subdir` 挂载以挂载根为界）。
 - 客户端级 `--qos-bandwidth` 等旧参数继续可用，与策略叠加。
 
-### 3.1 qosd：多租户策略服务
+### 3.1 qosd：独立仓库中的控制面
 
-**存储**（Redis）：
+qosd（策略服务 + qosctl CLI）已从 JuiceFS 仓库剥离，单独维护与发版：
+**https://github.com/taylor840326/qosd**
 
-| key | 内容 |
-|---|---|
-| `jfs:qos:policy:{volume}` | 策略 JSON（与本地 `policy.json` 同构） |
-| `jfs:qos:version:{volume}` | 版本计数器（服务端分配，写入时自增） |
-| `jfs:qos:volumes` | 卷索引（列表查询） |
+- 二进制由该项目发布（linux/darwin/windows，amd64/arm64，静态链接）；
+- 客户端只通过 `--qos-server` / `--qos-lease-url` 访问；
+- 本仓库只保留客户端侧实现（`pkg/qos` 的策略模型、限流器、租约 HTTP 客户端），
+  不再包含服务端代码与 `juicefs qosd` 子命令。
 
-**HTTP API**（`/v1/healthz` 免鉴权，其余需要 token；错误返回 `{"error": "..."}`）：
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/v1/healthz` | 健康检查 |
-| GET | `/v1/policies` | 列出策略；`?tenant=t1` 过滤 |
-| GET | `/v1/policies/{volume}` | 取某卷策略；不存在返回 404 |
-| PUT | `/v1/policies/{volume}` | 创建/整体替换策略（version 由服务端递增） |
-| DELETE | `/v1/policies/{volume}` | 删除策略 |
-| GET | `/v1/policies/{volume}/rules` | 规则列表 |
-| POST | `/v1/policies/{volume}/rules` | 新增规则（`path` 或 `ino` + `limits`，`id` 可省略） |
-| PUT | `/v1/policies/{volume}/rules/{id}` | 更新规则 |
-| DELETE | `/v1/policies/{volume}/rules/{id}` | 删除规则 |
-| POST | `/v1/grant` | 令牌租约（挂载进程使用） |
-
-```bash
-TOKEN=demo-token
-curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  --data @policy.json http://127.0.0.1:19567/v1/policies/mt-demo
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:19567/v1/policies/mt-demo
-curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"path":"proj-c","limits":{"bandwidth":10485760}}' \
-  http://127.0.0.1:19567/v1/policies/mt-demo/rules
-```
-
-写入方只需提供 `tenant`、`cap`、`rules`；`volume` 由路径填充，`version` 由服务端分配。同一 `path`/`ino` 重复返回 409。预算准入校验（`ValidateBudget`）尚未接到 API，属于 P1。
-
-**独立二进制参数**：
-
-| 参数 | 默认 | 说明 |
-|---|---|---|
-| `--listen` | `127.0.0.1:19567` | 监听地址；跨主机部署时配合 token 与网络隔离 |
-| `--redis` | env `JFS_QOSD_REDIS` | Redis DSN（`redis://host:port/db` 或 `host:port`），必填 |
-| `--token` | env `JFS_QOSD_TOKEN` | Bearer token；为空则跳过鉴权并打警告 |
-| `--log-level` | `info` | `info`/`warn`/`debug`，非法值退出码 2 |
-| `--version` | — | 打印版本后退出 |
-
-```bash
-make juicefs-qosd
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o juicefs-qosd-linux-amd64 ./cmd/qosd
-```
-
-**注意**：`juicefs qosd` 子命令已移除，qosd 只作为独立二进制发布。
+控制面 API、Redis 键布局、qosctl 用法见该仓库的 `docs/`。
 
 ### 3.2 qos.sh：策略运维助手
 
@@ -262,5 +220,5 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o juicefs-qosd-linux-amd64 ./cmd
 
 ## 相关文档
 
-- [07-qosd-api.md](07-qosd-api.md)：qosd HTTP 接口、curl 示例、Redis 键布局；
-- [08-qosctl.md](08-qosctl.md)：`qosctl` 命令行（`show/list/cap/set/del/reload`），与 `qos.sh` 功能对齐。
+- qosd/qosctl 的 API 与 CLI 文档：见独立仓库 https://github.com/taylor840326/qosd 的 `docs/`。
+- `qos.sh` 仍是本仓库的运维脚本，直接调用 qosd 的 HTTP API。

@@ -18,11 +18,7 @@ package qos
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -193,49 +189,36 @@ func TestCanceledCharge(t *testing.T) {
 	}
 }
 
-func TestCounterGrant(t *testing.T) {
-	c := NewCounter()
-	levels := []LeaseLevel{{Ino: 100, Rate: 1000}, {Ino: 0, Rate: 1000}}
-	// The bucket capacity is one lease quantum (rate/2 = 500).
-	if got := c.Grant("t1", levels, DimBandwidth, 480); got != 480 {
-		t.Fatalf("first grant: %d", got)
-	}
-	// Both levels were deducted; 20 tokens are left (plus a negligible refill).
-	got := c.Grant("t1", levels, DimBandwidth, 480)
-	if got < 18 || got > 30 {
-		t.Fatalf("second grant: %d", got)
-	}
-	if got := c.Grant("t2", levels, DimBandwidth, 480); got != 480 {
-		t.Fatalf("another tenant must have its own buckets: %d", got)
-	}
-}
-
+// countingLease is a LeaseClient that records call count and grants a fixed
+// number of tokens per call (zero = never grants).
 type countingLease struct {
-	mu      sync.Mutex
-	calls   int
 	latency time.Duration
 	perCall int64
+	mu      sync.Mutex
+	calls   int64
 }
 
 func (c *countingLease) Grant(ctx context.Context, tenant string, levels []LeaseLevel, dim string, want int64) (int64, error) {
 	c.mu.Lock()
 	c.calls++
 	c.mu.Unlock()
-	time.Sleep(c.latency)
-	if want > c.perCall {
-		want = c.perCall
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-time.After(c.latency):
 	}
-	return want, nil
+	if c.perCall <= 0 {
+		return 0, nil
+	}
+	return c.perCall, nil
 }
 
-func (c *countingLease) Calls() int {
+func (c *countingLease) Calls() int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.calls
 }
 
-// TestLeaseRequestCoalescing makes sure a burst of blocked operations does not
-// turn into one HTTP request per operation.
 func TestLeaseRequestCoalescing(t *testing.T) {
 	lease := &countingLease{latency: 5 * time.Millisecond, perCall: 10}
 	m := NewManager("t1", lease, false)
@@ -257,26 +240,6 @@ func TestLeaseRequestCoalescing(t *testing.T) {
 	}
 }
 
-func TestLeaseSharedBudgets(t *testing.T) {
-	counter := NewCounter()
-	srv := httptest.NewServer(counter.Handler("secret"))
-	defer srv.Close()
-
-	levels := []LeaseLevel{{Ino: 0, Rate: 1000}}
-	client := NewHTTPLeaseClient(srv.URL, "token-mismatch", 2)
-	m := NewManager("t1", client, false)
-	s := &Scope{Chain: []Level{{Ino: 0, Limits: Limits{Bandwidth: 1000}}}}
-	if err := m.Charge(context.Background(), s, Op{Bytes: 10}); err == nil {
-		t.Fatal("expected auth error")
-	}
-
-	client.Token = "secret"
-	if err := m.Charge(context.Background(), s, Op{Bytes: 10}); err != nil {
-		t.Fatalf("charge with token: %v", err)
-	}
-	_ = levels
-}
-
 func TestLeaseFailOpen(t *testing.T) {
 	s := &Scope{Chain: []Level{{Ino: 0, Limits: Limits{Bandwidth: 1 << 20}}}}
 	bad := NewHTTPLeaseClient("http://127.0.0.1:1", "", 2)
@@ -288,53 +251,6 @@ func TestLeaseFailOpen(t *testing.T) {
 	}
 }
 
-func TestCounterHandler(t *testing.T) {
-	counter := NewCounter()
-	h := counter.Handler("")
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-
-	body := `{"tenant":"t1","dim":"bandwidth","want":10,"levels":[{"ino":0,"rate":100000}]}`
-	resp, err := http.Post(srv.URL+"/v1/grant", "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out grantResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if out.Granted != 10 {
-		t.Fatalf("granted: %d", out.Granted)
-	}
-
-	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/grant", nil)
-	resp2, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp2.Body.Close()
-	if resp2.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("status: %d", resp2.StatusCode)
-	}
-}
-
-func TestCounterAuth(t *testing.T) {
-	srv := httptest.NewServer(NewCounter().Handler("tok"))
-	defer srv.Close()
-	body := `{"tenant":"t","dim":"bandwidth","want":1,"levels":[{"ino":0,"rate":10}]}`
-	resp, err := http.Post(srv.URL+"/v1/grant", "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", resp.StatusCode)
-	}
-}
-
-// TestChargeStaleAbortsWait checks that a blocked charge gives up as soon as
-// the policy changes, so the caller can re-resolve its scope.
 func TestChargeStaleAbortsWait(t *testing.T) {
 	lease := &countingLease{latency: 5 * time.Millisecond, perCall: 0} // never grants
 	m := NewManager("t1", lease, false)
