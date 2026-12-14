@@ -1,9 +1,12 @@
 name: release-qos
 
-# 定制版（qos 分支）发布流水线：在 fork 上打 v*-qos* tag 即产出二进制并发布到 GitHub Release。
+# 定制版（qos 分支）发布流水线：在 fork 上打 v*-qos* tag 即产出 8 个二进制并发布到 GitHub Release。
 # 不依赖上游 juicedata/* 的 secret：全部用仓库自带的 GITHUB_TOKEN 发布。
-# macOS 交叉编译在本账号可用的 ubuntu runner 上用 goreleaser-cross 容器里的 osxcross 完成
-#（GitHub 托管的 macOS runner 在本账号上不可用，实测直接 cancelled/永久 queued）。
+# 说明（2026-12-14 实测）：
+#   * 本账号可用的 GitHub 托管 runner：ubuntu-22.04、ubuntu-22.04-arm、windows-2022、windows-11-arm；
+#   * macOS runner（macos-13/14/15/latest）在本账号上不可用（直接 cancelled 或永久 queued），
+#     因此 darwin 产物在 ubuntu runner 上用 goreleaser-cross 容器里的 osxcross 交叉编译；
+#   * ceph 变体在 ubuntu runner 上装 librados-dev/librbd-dev（ceph 17.2.9）编译，动态链接。
 on:
   push:
     tags:
@@ -14,7 +17,6 @@ permissions:
 
 env:
   GO_VERSION: 'stable'
-  # 与上游同源：镜像内含 Go + osxcross（o64-clang / oa64-clang）交叉工具链
   CROSS_IMAGE: ghcr.io/goreleaser/goreleaser-cross:v1.24.0
 
 jobs:
@@ -25,8 +27,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-22.04,     target: linux-amd64 }
-          - { os: ubuntu-22.04-arm, target: linux-arm64 }
+          - { os: ubuntu-22.04,     target: linux-amd64,      ceph: false }
+          - { os: ubuntu-22.04-arm, target: linux-arm64,      ceph: false }
+          - { os: ubuntu-22.04,     target: linux-amd64-ceph, ceph: true }
+          - { os: ubuntu-22.04-arm, target: linux-arm64-ceph, ceph: true }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,17 +43,31 @@ jobs:
           echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
           echo "SHORT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "DATE=$(date -u +%F)" >> "$GITHUB_ENV"
-      - name: install musl
+      - name: install musl (static builds)
+        if: matrix.ceph == false
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
+      - name: install ceph client dev files
+        if: matrix.ceph == true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y librados-dev librbd-dev
+          dpkg -l | grep -E 'librados-dev|librbd-dev'
       - name: build (static musl)
-        env:
-          TARGET: ${{ matrix.target }}
+        if: matrix.ceph == false
         run: |
           LDF="-s -w -X github.com/juicedata/juicefs/pkg/version.revision=${SHORT} -X github.com/juicedata/juicefs/pkg/version.revisionDate=${DATE} -linkmode external -extldflags '-static'"
           CGO_ENABLED=1 CC=musl-gcc go build -buildvcs=false -trimpath -ldflags "$LDF" -o juicefs .
           file juicefs
+          ./juicefs version
+      - name: build (ceph, dynamic librados)
+        if: matrix.ceph == true
+        run: |
+          LDF="-s -w -X github.com/juicedata/juicefs/pkg/version.revision=${SHORT} -X github.com/juicedata/juicefs/pkg/version.revisionDate=${DATE}"
+          CGO_ENABLED=1 go build -buildvcs=false -trimpath -tags ceph -ldflags "$LDF" -o juicefs .
+          file juicefs
+          ldd juicefs | grep -E 'librados|librbd'
           ./juicefs version
       - name: package
         env:
@@ -101,8 +119,14 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: build windows-amd64
-    runs-on: windows-2022
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022,   target: windows-amd64, msys: MINGW64,   pkg: mingw-w64-x86_64-gcc,          cc: gcc }
+          - { os: windows-11-arm, target: windows-arm64, msys: CLANGARM64, pkg: mingw-w64-clang-aarch64-clang, cc: clang }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -110,9 +134,9 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: ${{ matrix.msys }}
           update: false
-          install: mingw-w64-x86_64-gcc
+          install: ${{ matrix.pkg }}
           path-type: inherit
       - name: build variables
         shell: bash
@@ -120,11 +144,14 @@ jobs:
           echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
           echo "SHORT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "DATE=$(date -u +%F)" >> "$GITHUB_ENV"
-      - name: build (mingw)
+      - name: build
         shell: msys2 {0}
+        env:
+          CC: ${{ matrix.cc }}
         run: |
           set -e
           export CGO_CFLAGS="-I$(cygpath -m "$PWD/hack/winfsp_headers")"
+          go env GOARCH
           go build -buildvcs=false -trimpath -buildmode exe \
             -ldflags "-s -w -X github.com/juicedata/juicefs/pkg/version.revision=${SHORT} -X github.com/juicedata/juicefs/pkg/version.revisionDate=${DATE}" \
             -o juicefs.exe .
@@ -132,11 +159,11 @@ jobs:
       - name: package
         shell: pwsh
         run: |
-          Compress-Archive -Path juicefs.exe,LICENSE,README.md -DestinationPath "juicefs-$env:VERSION-windows-amd64.zip"
-          Get-Item "juicefs-$env:VERSION-windows-amd64.zip" | Select-Object Name,Length
+          Compress-Archive -Path juicefs.exe,LICENSE,README.md -DestinationPath "juicefs-$env:VERSION-${{ matrix.target }}.zip"
+          Get-Item "juicefs-$env:VERSION-${{ matrix.target }}.zip" | Select-Object Name,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-amd64
+          name: ${{ matrix.target }}
           path: juicefs-*.zip
           if-no-files-found: error
 
@@ -158,27 +185,32 @@ jobs:
 
       - name: release notes
         env:
-          VERSION: ${{ github.ref_name }}
+          V: ${{ github.ref_name }}
         run: |
+          V="${V#v}"
           cat > notes.md <<EOF
-          ## JuiceFS 定制版 ${VERSION}
+          ## JuiceFS 定制版 v${V}
 
-          基于上游 **v1.3.4** 的 QoS 定制构建（客户端侧限流：\`--qos-bandwidth-mbps\`、\`--qos-iops\`、
-          \`--qos-multi-tenant\`、租约计数、动态策略热加载等，详见 \`docs/zh_cn/qos/\`）。
+          基于上游 **v1.3.4** 的客户端侧 QoS 定制构建：\`--qos-bandwidth-mbps\`、\`--qos-iops\`、
+          \`--qos-multi-tenant\`、租约计数、动态策略热加载等（详见仓库 \`docs/zh_cn/qos/\`）。
 
           | 文件 | 平台 | 架构 | 说明 |
           | --- | --- | --- | --- |
-          | \`juicefs-${VERSION#v}-linux-amd64.tar.gz\` | Linux | x86_64 | 静态 musl，不依赖 glibc（RockyLinux 7+ / Ubuntu 22.04+） |
-          | \`juicefs-${VERSION#v}-linux-arm64.tar.gz\` | Linux | aarch64 | 静态 musl |
-          | \`juicefs-${VERSION#v}-darwin-arm64.tar.gz\` | macOS | Apple Silicon | 需 macFUSE |
-          | \`juicefs-${VERSION#v}-darwin-amd64.tar.gz\` | macOS | Intel | 需 macFUSE |
-          | \`juicefs-${VERSION#v}-windows-amd64.zip\` | Windows | x86_64 | 需 WinFsp |
+          | \`juicefs-${V}-linux-amd64.tar.gz\` | Linux | x86_64 | 静态 musl，不依赖 glibc（RockyLinux 7+ / Ubuntu 22.04+） |
+          | \`juicefs-${V}-linux-arm64.tar.gz\` | Linux | aarch64 | 静态 musl |
+          | \`juicefs-${V}-linux-amd64-ceph.tar.gz\` | Linux | x86_64 | 动态链接 librados/librbd（构建于 ceph 17.2.9），宿主需装 ceph 客户端库 |
+          | \`juicefs-${V}-linux-arm64-ceph.tar.gz\` | Linux | aarch64 | 同上 |
+          | \`juicefs-${V}-darwin-arm64.tar.gz\` | macOS | Apple Silicon | 需 macFUSE |
+          | \`juicefs-${V}-darwin-amd64.tar.gz\` | macOS | Intel | 需 macFUSE |
+          | \`juicefs-${V}-windows-amd64.zip\` | Windows | x86_64 | 需 WinFsp |
+          | \`juicefs-${V}-windows-arm64.zip\` | Windows | arm64 | 需 WinFsp |
 
-          校验：\`sha256sum -c checksums.txt\`（macOS 用 \`shasum -a 256 -c\`）。
+          校验：\`sha256sum -c checksums.txt\`（macOS 用 \`shasum -a 256 -c checksums.txt\`）。
           安装：解压后把 \`juicefs\` 放入 PATH，\`juicefs version\` 显示 \`1.3.4+<日期>.<commit>\`。
 
-          > 说明：GitHub 托管的 macOS runner 在本仓库账号下不可用，darwin 产物由 ubuntu runner 上的
-          > osxcross 交叉编译生成；ceph（librados）变体待下一轮加入。
+          > 构建说明：linux/windows 在 GitHub 官方 runner 原生编译（含 arm64 runner），darwin 用
+          > osxcross 交叉编译（本账号无法使用 GitHub 托管的 macOS runner）。ceph 变体依赖目标机的
+          > \`librados.so.2\` / \`librbd.so.1\`（与目标机 ceph 客户端版本匹配即可）。
           EOF
 
       - name: publish
