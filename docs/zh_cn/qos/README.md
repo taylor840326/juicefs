@@ -12,6 +12,7 @@
 | [04-evolution-analysis.md](04-evolution-analysis.md) | 多租户演进：角色与预算、目录级策略、严格分区、层级令牌桶与集中计数 |
 | [05-multitenant-implementation.md](05-multitenant-implementation.md) | 多租户需求落盘与实现方案：功能/非功能需求与验收标准、scope 解析、租约与计数服务、控制面 API、代码改造清单、里程碑与待决问题 |
 | [06-multitenant-client-implementation.md](06-multitenant-client-implementation.md) | P0 客户端落地：策略解析与 scope 缓存、层级桶、qosd 多租户策略服务（Redis + CRUD API）、门控清单、CLI 与测试 |
+| [07-release-and-upgrade.md](07-release-and-upgrade.md) | 双仓协作规则（官方镜像 / 定制仓）、上游 tag 升级流程与实测适配结果、tag 触发 CI/Release 现状与需求、8 个产物的二进制兼容矩阵（Win/Linux/macOS × amd64/arm64，含 librados 与 RockyLinux 7+ / Ubuntu 22.04+） |
 
 ## 多租户能力（P0）
 
