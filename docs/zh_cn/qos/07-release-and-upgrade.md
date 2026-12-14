@@ -277,9 +277,9 @@ fork 自有的发布流水线：**不依赖上游 secret 与上游镜像**，tag
 | Q2 | 升级目标：先 `v1.3.4` 还是直接 `v1.4.2` | **已定：先 `v1.3.4`（已完成，tag `v1.3.4-qos`）**，`v1.4.x` 另行排期 | 排期 |
 | Q3 | rebase 还是 merge（3.5） | `v1.3.x` rebase、跨大版本 merge | 历史形态 |
 | Q4 | Java SDK jar 是否继续发布 | 不发布 | 体积与 Maven 凭证 |
-| Q5 | windows-arm64 是否本期交付 | 需 PoC 后定 | 矩阵 B4 |
-| Q6 | ceph 变体的 arm64 构建环境 | 需 PoC | 矩阵 B8 |
-| Q7 | 构建镜像自建还是用公共镜像 | 自建（可重复性 + 不依赖第三方） | F5/F10 |
+| Q5 | windows-arm64 是否本期交付 | **已交付**（`windows-11-arm` runner + MSYS2 CLANGARM64 实测构建成功） | 矩阵 B4 |
+| Q6 | ceph 变体的 arm64 构建环境 | **已交付**（`ubuntu-22.04-arm` 装 `librados-dev/librbd-dev`，ceph 17.2.9） | 矩阵 B8 |
+| Q7 | 构建镜像自建还是用公共镜像 | 暂用公共镜像 `ghcr.io/goreleaser/goreleaser-cross:v1.24.0`（仅 darwin 交叉编译 job 使用，版本在 workflow 注释与 env 中固定）；后续可改为自建并固定 digest | F5/F10 |
 
 ## 10. 附录：本文数据的复现命令
 
@@ -306,4 +306,45 @@ gh api repos/taylor840326/juicefs/actions/permissions
 gh api repos/taylor840326/juicefs/actions/workflows --jq '.total_count'
 gh api repos/taylor840326/juicefs/actions/secrets   --jq '.total_count'
 gh release view v1.4.2 --repo juicedata/juicefs --json assets --jq '.assets[].name'
+```
+
+
+## 11. 实施记录与发布结果（2026-12-14）
+
+### 11.1 已落地的流水线：`.github/workflows/release-qos.yml`
+
+- **触发**：`push` tag `v*-qos*`（非默认分支上的 workflow 文件在 tag push 时同样会触发并自动注册，已实测）；不依赖任何 `juicedata/*` secret，只用仓库自带 `GITHUB_TOKEN`（`permissions: contents: write`）。
+- **可用 runner 实测**：本账号可用 `ubuntu-22.04`、`ubuntu-22.04-arm`、`windows-2022`、`windows-11-arm`；**GitHub 托管 macOS runner 均不可用**（`macos-14` 立即 cancelled、0 steps；`macos-13`/`macos-15`/`macos-latest` 永久 queued 十几分钟无 runner）。
+- **job 设计**：
+  - `build-linux`（matrix 4 项）：`ubuntu-22.04`/`ubuntu-22.04-arm` × 静态 musl（`musl-tools` + `-linkmode external -extldflags '-static'`）/ ceph 变体（`apt install librados-dev librbd-dev`，ceph 17.2.9，`-tags ceph`，动态链接 `librados.so.2`/`librbd.so.1`，用 `ldd | grep -E 'librados|librbd'` 自检）。
+  - `build-darwin`：`ubuntu-22.04` 上 `docker run --entrypoint bash -e CGO_ENABLED=1 -v "$PWD:/src" -w /src ghcr.io/goreleaser/goreleaser-cross:v1.24.0`，容器内 `GOOS=darwin GOARCH=arm64 CC=oa64-clang` / `GOARCH=amd64 CC=o64-clang`，必须 `-buildvcs=false`（否则 `error obtaining VCS status: exit status 128`）；产物在打包前改名为 `juicefs`。
+  - `build-windows`（matrix 2 项）：`windows-2022` + `msys2/setup-msys2@v2` `msystem: MINGW64` `install: mingw-w64-x86_64-gcc`（`CC=gcc`）；`windows-11-arm` + `msystem: CLANGARM64` `install: mingw-w64-clang-aarch64-clang`（`CC=clang`）；构建 shell 为 `msys2 {0}`，必须 `export CGO_CFLAGS="-I$(cygpath -m "$PWD/hack/winfsp_headers")"`（cgofuse cgo 直接 `#include <fuse_common.h>`；用 `cygpath -m` 得 `D:/a/...` 正斜杠）。
+  - `release`：`download-artifact@v4`（`merge-multiple: true`）→ `sha256sum * > checksums.txt` → 生成说明 → 若同名 Release 已存在则 `gh release upload --clobber`，否则 `gh release create`；随后 `gh release edit --title --notes-file --draft=false` 保证**非草稿发布且说明同步**；`gh` 命令均带 `-R "$GITHUB_REPOSITORY"`（否则报 `not a git repository`）。
+- **产物命名**：`VERSION=${GITHUB_REF_NAME#v}` 后去掉 `-qos` 后缀（`${BASE%%-qos*}`），与上游命名对齐：`juicefs-1.3.4-linux-amd64.tar.gz` 等 8 个包 + `checksums.txt`。
+- **打包内容**：Linux/macOS tar 含 `juicefs`、`LICENSE`、`README.md`；Windows zip 含 `juicefs.exe`、`LICENSE`、`README.md`。
+
+### 11.2 实测结果
+
+| 项 | 结果 |
+|---|---|
+| 首次完整端到端运行 | run `49246730214`（tag `v1.3.4-qos` → `qos` 分支提交 `ad0e7cda`）：8 个 job **全部成功** |
+| 各 job 耗时 | linux-amd64 41s、linux-arm64 1m3s、linux-amd64-ceph 2m15s、linux-arm64-ceph 2m1s、windows-amd64 2m43s、windows-arm64 5m18s、darwin(osxcross) 7m4s、publish 11s |
+| Release | `https://github.com/taylor840326/juicefs/releases/tag/v1.3.4-qos`，非草稿（`isDraft=false`），9 个资产（8 包 + `checksums.txt`） |
+| 抽样验证 | `darwin-arm64` 包下载解压后 `file` = Mach-O 64-bit executable arm64、`./juicefs version` = `1.3.4+2026-12-14.ad0e7cd`；`checksums.txt` 对 darwin-arm64 / linux-amd64-ceph / windows-arm64 校验 `OK`；linux-amd64-ceph tar 内含 `juicefs LICENSE README.md`；windows-arm64 zip 内含 `juicefs.exe LICENSE README.md` |
+| 旧的首轮手工发布 | 已删除 5 个带 `-qos-` 的旧资产，避免同一 Release 混两套命名 |
+
+### 11.3 尚未验证（需目标环境）
+
+- V3：静态 Linux 包在 `rockylinux:7` / `ubuntu:22.04` 容器里跑 `juicefs version`（本机未做容器实测）。
+- V4：ceph 变体在有 Ceph 集群与客户端库的机器上 `ceph://` 实际读写（仅在 CI 里检查了动态链接与 `version`）。
+- V6：Windows amd64/arm64 在 WinFsp 实机上的挂载读写。
+- V2 抽检：本机 darwin-arm64 已验 `mount --help | grep qos-` = 14 个参数；其余平台未逐一抽检。
+
+### 11.4 后续发布操作
+
+```bash
+# 在 qos 分支提交后，打新 tag 并推送即自动出 8 个包并发布 Release：
+git tag -a v1.3.4-qos.2 -m "..." && git push fork v1.3.4-qos.2
+# 重发同一个 tag：删除并重推 tag（只有 tag push 事件会触发；workflow_dispatch 需默认分支有该文件）
+git push fork :refs/tags/v1.3.4-qos && git tag -fa v1.3.4-qos -m "..." && git push fork v1.3.4-qos
 ```
