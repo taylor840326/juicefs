@@ -32,14 +32,14 @@ RUN bash -c "if [[ ${TARGETARCH} == amd64 ]]; then mkdir -p /home/travis/.m2 && 
 
 WORKDIR /workspace
 ENV GOPROXY=${GOPROXY:-https://proxy.golang.org}
+# 与官方 juicedata/mount:ce-* 发布镜像一致：双架构统一静态编译标准版（CGO_ENABLED=0，不带 ceph/fdb/gluster 标签）。
+# 官方发布镜像中的 juicefs 为 `not a dynamic executable`；而原 Dockerfile amd64 分支的 juicefs.all 会动态链接
+# librados/libfdb，在部分发行版/模拟环境（如 Apple Silicon 的 x86 模拟）下启动即 SIGSEGV，故默认不启用。
+# 如需 ceph/fdb/gluster 支持，把下面的 `make juicefs` 改为 `make juicefs.all && mv juicefs.all juicefs`（仅 amd64）。
 RUN apt-get update && apt-get install -y musl-tools && \
     cd /workspace && git clone --branch=$JUICEFS_REPO_BRANCH $JUICEFS_REPO_URL && \
     cd juicefs && git checkout $JUICEFS_REPO_REF && \
-    bash -c "# 与官方 juicedata/mount:ce-* 发布镜像一致：静态编译标准版（CGO_ENABLED=0，不带 ceph/fdb/gluster 标签）。
-    # 官方发布镜像中的 juicefs 即 `file` 显示 not a dynamic executable；ceph 分支的 juicefs.all 会动态链接 librados/libfdb，
-    # 在不同发行版/模拟环境（如 Apple Silicon 的 x86 模拟）上存在兼容风险，故默认不启用。
-    # 如需 ceph/fdb/gluster 支持，可改为： if [[ ${TARGETARCH} == amd64 ]]; then make juicefs.all && mv juicefs.all juicefs; else make juicefs; fi
-    make juicefs" && \
+    make juicefs && \
     mv juicefs /usr/local/bin/juicefs
 
 # ----------
