@@ -348,3 +348,12 @@ git tag -a v1.3.4-qos.2 -m "..." && git push fork v1.3.4-qos.2
 # 重发同一个 tag：删除并重推 tag（只有 tag push 事件会触发；workflow_dispatch 需默认分支有该文件）
 git push fork :refs/tags/v1.3.4-qos && git tag -fa v1.3.4-qos -m "..." && git push fork v1.3.4-qos
 ```
+
+
+## 12. Docker 镜像（2026-12-14 新增）
+
+- **目标**：与官方 `juicedata/mount:ce-*` 同款的客户端镜像，推送到 Docker Hub `taylor840326/mount:ce-v1.3.4-qos`（`linux/amd64` + `linux/arm64`）。
+- **Dockerfile**：官方 `juicedata/juicefs-csi-driver@66a66f3` 的 `docker/ce.juicefs.Dockerfile`，原样固化在 `hack/docker/ce.juicefs.Dockerfile`（多阶段：`golang:1.25-bookworm` 编译 juicefs → `debian:bookworm-slim` 运行环境 + fuse3 + 工具 + ceph/gluster/fdb 运行库 + kubectl v1.14.8，`/bin/mount.juicefs` 软链）。amd64 走 `make juicefs.all`（ceph+fdb+gluster 标签），arm64 走 `make juicefs`（与官方一致）。
+- **流水线**：`.github/workflows/docker-qos.yml`，与 release-qos 一样由 `push` tag `v*-qos*` 触发；用 `docker/setup-qemu-action` + `setup-buildx-action` 构建双架构，`docker/login-action` 用仓库 secret `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` 登录，`build-push-action@v6` 推送；tag 名 = `ce-${GITHUB_REF_NAME}`（即 `ce-v1.3.4-qos`）；源码构建参数 `JUICEFS_REPO_URL=https://github.com/taylor840326/juicefs`、`JUICEFS_REPO_BRANCH=qos`、`JUICEFS_REPO_REF=${GITHUB_REF_NAME}`。
+- **本机验证（arm64 单架构，OrbStack）**：用同一 Dockerfile + 上述 build args 构建成功；镜像内 `juicefs version` = `1.3.4+2026-12-14.ad0e7cda`，`juicefs mount --help | grep -c -- --qos-` = 14，`fuse3 3.14.0` 已装，`/bin/mount.juicefs` 软链存在；镜像大小 349MB。
+- **前置条件（待用户完成）**：在 fork 仓库 Settings → Secrets and variables → Actions 添加 `DOCKERHUB_USERNAME`（`taylor840326`）与 `DOCKERHUB_TOKEN`（Docker Hub Access Token，Read & Write）；之后重推 tag `v1.3.4-qos`（`git tag -f -a v1.3.4-qos <commit> && git push -f fork v1.3.4-qos`）即触发。
