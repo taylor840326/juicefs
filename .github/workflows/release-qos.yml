@@ -1,8 +1,9 @@
 name: release-qos
 
-# 定制版（qos 分支）发布流水线：在 fork 上打 v*-qos* tag 即出二进制。
-# 不依赖上游 juicedata/* 的 secret 与私有镜像：全部在 GitHub 官方 runner 上原生/交叉编译，
-# 用仓库自带的 GITHUB_TOKEN 发布 Release。
+# 定制版（qos 分支）发布流水线：在 fork 上打 v*-qos* tag 即产出二进制并发布到 GitHub Release。
+# 不依赖上游 juicedata/* 的 secret：全部用仓库自带的 GITHUB_TOKEN 发布。
+# macOS 交叉编译在本账号可用的 ubuntu runner 上用 goreleaser-cross 容器里的 osxcross 完成
+#（GitHub 托管的 macOS runner 在本账号上不可用，实测直接 cancelled/永久 queued）。
 on:
   push:
     tags:
@@ -13,121 +14,133 @@ permissions:
 
 env:
   GO_VERSION: 'stable'
+  # 与上游同源：镜像内含 Go + osxcross（o64-clang / oa64-clang）交叉工具链
+  CROSS_IMAGE: ghcr.io/goreleaser/goreleaser-cross:v1.24.0
 
 jobs:
-  build:
+  build-linux:
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-22.04,     target: linux-amd64,  platform: linux }
-          - { os: ubuntu-22.04-arm, target: linux-arm64,  platform: linux }
-          - { os: macos-14,         target: darwin-arm64, platform: darwin }
-          - { os: macos-14,         target: darwin-amd64, platform: darwin }
-          - { os: windows-2022,     target: windows-amd64, platform: windows }
+          - { os: ubuntu-22.04,     target: linux-amd64 }
+          - { os: ubuntu-22.04-arm, target: linux-arm64 }
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ github.ref_name }}
-
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: false
-
-      - name: set build variables
-        shell: bash
+      - name: build variables
         run: |
-          echo "TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
           echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
           echo "SHORT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           echo "DATE=$(date -u +%F)" >> "$GITHUB_ENV"
-
-      - name: install musl toolchain
-        if: matrix.platform == 'linux'
+      - name: install musl
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-
-      - name: build (linux, static musl)
-        if: matrix.platform == 'linux'
-        shell: bash
+      - name: build (static musl)
         env:
           TARGET: ${{ matrix.target }}
         run: |
           LDF="-s -w -X github.com/juicedata/juicefs/pkg/version.revision=${SHORT} -X github.com/juicedata/juicefs/pkg/version.revisionDate=${DATE} -linkmode external -extldflags '-static'"
-          CGO_ENABLED=1 CC=musl-gcc go build -trimpath -ldflags "$LDF" -o juicefs .
+          CGO_ENABLED=1 CC=musl-gcc go build -buildvcs=false -trimpath -ldflags "$LDF" -o juicefs .
           file juicefs
           ./juicefs version
-
-      - name: build (darwin)
-        if: matrix.platform == 'darwin'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          LDF="-s -w -X github.com/juicedata/juicefs/pkg/version.revision=${SHORT} -X github.com/juicedata/juicefs/pkg/version.revisionDate=${DATE}"
-          if [ "$TARGET" = "darwin-amd64" ]; then
-            export GOARCH=amd64
-            export CGO_CFLAGS="-arch x86_64"
-            export CGO_LDFLAGS="-arch x86_64"
-          fi
-          CGO_ENABLED=1 go build -trimpath -ldflags "$LDF" -o juicefs .
-          ./juicefs version
-          file juicefs
-
-      - uses: msys2/setup-msys2@v2
-        if: matrix.platform == 'windows'
-        with:
-          msystem: MINGW64
-          update: false
-          install: mingw-w64-x86_64-gcc
-          path-type: inherit
-
-      - name: build (windows, mingw)
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          $env:CC = "C:\msys64\mingw64\bin\gcc.exe"
-          New-Item -ItemType Directory -Force include\winfsp | Out-Null
-          Copy-Item hack\winfsp_headers\* include\winfsp\
-          $inc = (Get-Location).Path
-          $env:CGO_CFLAGS = "-I$inc\include"
-          $ld = "-s -w -X github.com/juicedata/juicefs/pkg/version.revision=$env:SHORT -X github.com/juicedata/juicefs/pkg/version.revisionDate=$env:DATE"
-          go build -trimpath -buildmode exe -ldflags "$ld" -o juicefs.exe .
-          .\juicefs.exe version
-
-      - name: package (unix)
-        if: matrix.platform != 'windows'
-        shell: bash
+      - name: package
         env:
           TARGET: ${{ matrix.target }}
         run: |
           tar -czf "juicefs-${VERSION}-${TARGET}.tar.gz" juicefs LICENSE README.md
           ls -lh "juicefs-${VERSION}-${TARGET}.tar.gz"
-
-      - name: package (windows)
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          Compress-Archive -Path juicefs.exe,LICENSE,README.md -DestinationPath "juicefs-$env:VERSION-$env:TARGET.zip"
-          Get-Item "juicefs-$env:VERSION-$env:TARGET.zip" | Select-Object Name,Length
-
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: |
-            juicefs-*.tar.gz
-            juicefs-*.zip
+          path: juicefs-*.tar.gz
           if-no-files-found: error
-          compression-level: 0
+
+  build-darwin:
+    name: build darwin (osxcross)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: build variables
+        run: |
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "SHORT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "DATE=$(date -u +%F)" >> "$GITHUB_ENV"
+      - name: cross build darwin amd64 + arm64
+        run: |
+          docker run --rm --entrypoint bash \
+            -v "$PWD:/src" -w /src \
+            -e CGO_ENABLED=1 \
+            -e SHORT="$SHORT" -e DATE="$DATE" \
+            "$CROSS_IMAGE" -c '
+              set -e
+              LDF="-s -w -X github.com/juicedata/juicefs/pkg/version.revision=${SHORT} -X github.com/juicedata/juicefs/pkg/version.revisionDate=${DATE}"
+              GOOS=darwin GOARCH=arm64 CC=oa64-clang go build -buildvcs=false -trimpath -ldflags "$LDF" -o juicefs-darwin-arm64 .
+              GOOS=darwin GOARCH=amd64 CC=o64-clang go build -buildvcs=false -trimpath -ldflags "$LDF" -o juicefs-darwin-amd64 .
+              file juicefs-darwin-arm64 juicefs-darwin-amd64
+            '
+      - name: package
+        run: |
+          for a in arm64 amd64; do
+            tar -czf "juicefs-${VERSION}-darwin-${a}.tar.gz" "juicefs-darwin-${a}" LICENSE README.md
+          done
+          ls -lh juicefs-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darwin-all
+          path: juicefs-*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: build windows-amd64
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+          path-type: inherit
+      - name: build variables
+        shell: bash
+        run: |
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "SHORT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "DATE=$(date -u +%F)" >> "$GITHUB_ENV"
+      - name: build (mingw)
+        shell: msys2 {0}
+        run: |
+          set -e
+          export CGO_CFLAGS="-I$(cygpath -m "$PWD/hack/winfsp_headers")"
+          go build -buildvcs=false -trimpath -buildmode exe \
+            -ldflags "-s -w -X github.com/juicedata/juicefs/pkg/version.revision=${SHORT} -X github.com/juicedata/juicefs/pkg/version.revisionDate=${DATE}" \
+            -o juicefs.exe .
+          ./juicefs.exe version
+      - name: package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path juicefs.exe,LICENSE,README.md -DestinationPath "juicefs-$env:VERSION-windows-amd64.zip"
+          Get-Item "juicefs-$env:VERSION-windows-amd64.zip" | Select-Object Name,Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-amd64
+          path: juicefs-*.zip
+          if-no-files-found: error
 
   release:
     name: publish release
-    needs: build
+    needs: [build-linux, build-darwin, build-windows]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
@@ -142,26 +155,28 @@ jobs:
           cat checksums.txt
 
       - name: release notes
-        shell: bash
+        env:
+          VERSION: ${{ github.ref_name }}
         run: |
           cat > notes.md <<EOF
-          ## JuiceFS 定制版 ${GITHUB_REF_NAME}
+          ## JuiceFS 定制版 ${VERSION}
 
-          基于上游 **v1.3.4**（\`29ea3a5\`）的 QoS 定制构建，包含客户端侧 QoS 限流能力
-          （\`--qos-*\` 参数、多租户 scope、租约计数、动态策略热加载）。
+          基于上游 **v1.3.4** 的 QoS 定制构建（客户端侧限流：\`--qos-bandwidth-mbps\`、\`--qos-iops\`、
+          \`--qos-multi-tenant\`、租约计数、动态策略热加载等，详见 \`docs/zh_cn/qos/\`）。
 
           | 文件 | 平台 | 架构 | 说明 |
           | --- | --- | --- | --- |
-          | \`juicefs-${VERSION}-linux-amd64.tar.gz\` | Linux | x86_64 | 静态（musl），不依赖 glibc，适用于 RockyLinux 7+ / Ubuntu 22.04+ |
-          | \`juicefs-${VERSION}-linux-arm64.tar.gz\` | Linux | aarch64 | 静态（musl），同上 |
-          | \`juicefs-${VERSION}-darwin-arm64.tar.gz\` | macOS | Apple Silicon | 需 macFUSE |
-          | \`juicefs-${VERSION}-darwin-amd64.tar.gz\` | macOS | Intel | 需 macFUSE |
-          | \`juicefs-${VERSION}-windows-amd64.zip\` | Windows | x86_64 | 需 WinFsp |
+          | \`juicefs-${VERSION#v}-linux-amd64.tar.gz\` | Linux | x86_64 | 静态 musl，不依赖 glibc（RockyLinux 7+ / Ubuntu 22.04+） |
+          | \`juicefs-${VERSION#v}-linux-arm64.tar.gz\` | Linux | aarch64 | 静态 musl |
+          | \`juicefs-${VERSION#v}-darwin-arm64.tar.gz\` | macOS | Apple Silicon | 需 macFUSE |
+          | \`juicefs-${VERSION#v}-darwin-amd64.tar.gz\` | macOS | Intel | 需 macFUSE |
+          | \`juicefs-${VERSION#v}-windows-amd64.zip\` | Windows | x86_64 | 需 WinFsp |
 
           校验：\`sha256sum -c checksums.txt\`（macOS 用 \`shasum -a 256 -c\`）。
+          安装：解压后把 \`juicefs\` 放入 PATH，\`juicefs version\` 显示 \`1.3.4+<日期>.<commit>\`。
 
-          安装：解压后把 \`juicefs\` 放到 PATH，\`juicefs version\` 会显示
-          \`1.3.4+<构建日期>.<commit>\`。
+          > 说明：GitHub 托管的 macOS runner 在本仓库账号下不可用，darwin 产物由 ubuntu runner 上的
+          > osxcross 交叉编译生成；ceph（librados）变体待下一轮加入。
           EOF
 
       - name: publish
