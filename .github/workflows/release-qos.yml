@@ -187,12 +187,11 @@ jobs:
           cat checksums.txt
 
       - name: release notes
-        env:
-          V: ${{ github.ref_name }}
         run: |
-          V="${V#v}"
+          TAGV="${GITHUB_REF_NAME#v}"
+          V="${TAGV%%-qos*}"
           cat > notes.md <<EOF
-          ## JuiceFS 定制版 v${V}
+          ## JuiceFS 定制版 v${TAGV}
 
           基于上游 **v1.3.4** 的客户端侧 QoS 定制构建：\`--qos-bandwidth-mbps\`、\`--qos-iops\`、
           \`--qos-multi-tenant\`、租约计数、动态策略热加载等（详见仓库 \`docs/zh_cn/qos/\`）。
@@ -227,4 +226,5 @@ jobs:
           else
             gh release create "$TAG" dist/* $R --title "$TAG" --notes-file notes.md
           fi
-          gh release view "$TAG" $R --json assets --jq '.assets[].name'
+          gh release edit "$TAG" $R --title "$TAG" --notes-file notes.md --draft=false
+          gh release view "$TAG" $R --json isDraft,assets --jq '{isDraft, assets: [.assets[].name]}'
